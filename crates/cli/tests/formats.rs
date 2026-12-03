@@ -1128,6 +1128,73 @@ fn assert_split_refused(given: &Path, first: &Path, says: &str) {
     assert!(!stub_of(first).exists());
 }
 
+/// The bytes of a forged end record appended as the real one's comment: it
+/// claims the set holds nothing and points its empty central directory at
+/// itself, so on its own it reads as a whole empty archive.
+fn forged_end_record(zip: &Path, parts: usize) {
+    let mut b = fs::read(zip).unwrap();
+    let real = b.len() - 22;
+    assert_eq!(
+        u32::from_le_bytes(b[real..real + 4].try_into().unwrap()),
+        0x0605_4b50,
+        "the last segment must end in an end record"
+    );
+    let mut fake = 0x0605_4b50u32.to_le_bytes().to_vec();
+    fake.extend_from_slice(&((parts - 1) as u16).to_le_bytes());
+    fake.extend_from_slice(&((parts - 1) as u16).to_le_bytes());
+    fake.extend_from_slice(&0u16.to_le_bytes());
+    fake.extend_from_slice(&0u16.to_le_bytes());
+    fake.extend_from_slice(&0u32.to_le_bytes());
+    fake.extend_from_slice(&(b.len() as u32).to_le_bytes());
+    fake.extend_from_slice(&0u16.to_le_bytes());
+    b[real + 20..real + 22].copy_from_slice(&(fake.len() as u16).to_le_bytes());
+    b.extend_from_slice(&fake);
+    fs::write(zip, b).unwrap();
+}
+
+/// A forged end record inside the real one's comment must not pass for the
+/// index: both read as whole archives, and taking the forged one at face
+/// value deletes every part with nothing extracted.
+#[test]
+fn a_forged_end_record_in_the_comment_is_refused() {
+    let files = sample_files();
+    let tmp = TempDir::new().unwrap();
+    let first = split_zip_of(tmp.path(), &files, &Split::default());
+    let parts = split_zip_parts(&first).len();
+    forged_end_record(&first.with_extension("zip"), parts);
+    assert_split_refused(&first, &first, "more than one readable index");
+}
+
+/// A set whose whole index is a forged empty one, with no second record to
+/// contradict it, is refused too: extracting it in place would only delete
+/// the set.
+#[test]
+fn a_split_zip_whose_index_names_no_entries_is_refused() {
+    let files = sample_files();
+    let tmp = TempDir::new().unwrap();
+    let first = split_zip_of(tmp.path(), &files, &Split::default());
+    let last = first.with_extension("zip");
+    let parts = split_zip_parts(&first).len();
+    // Cut the last segment at its central directory and end it in a record
+    // that names no entries and points at itself.
+    let mut b = fs::read(&last).unwrap();
+    let real = b.len() - 22;
+    let cd_size = u32::from_le_bytes(b[real + 12..real + 16].try_into().unwrap()) as usize;
+    let cd_at = b.len() - 22 - cd_size;
+    b.truncate(cd_at);
+    let mut fake = 0x0605_4b50u32.to_le_bytes().to_vec();
+    fake.extend_from_slice(&((parts - 1) as u16).to_le_bytes());
+    fake.extend_from_slice(&((parts - 1) as u16).to_le_bytes());
+    fake.extend_from_slice(&0u16.to_le_bytes());
+    fake.extend_from_slice(&0u16.to_le_bytes());
+    fake.extend_from_slice(&0u32.to_le_bytes());
+    fake.extend_from_slice(&(b.len() as u32).to_le_bytes());
+    fake.extend_from_slice(&0u16.to_le_bytes());
+    b.extend_from_slice(&fake);
+    fs::write(&last, b).unwrap();
+    assert_split_refused(&first, &first, "names no entries");
+}
+
 #[test]
 fn a_native_split_zip_with_a_part_missing_or_extra_is_refused() {
     let files = sample_files();

@@ -395,7 +395,16 @@ fn refuse_lone_segment(storage: &Storage) -> Result<()> {
     let want = len.min(END_SEARCH);
     let mut r = storage.reader(None);
     let t = read_at(&mut r, len - want, want as usize)?;
-    let Some(at) = find_eocd(&t) else {
+    let candidates = eocd_candidates(&t);
+    if candidates.len() > 1 {
+        let path = storage.primary();
+        bail!(
+            "{} ends in more than one end-of-archive record, so a whole ZIP cannot be told \
+             from a forged one. Nothing was modified",
+            path.display()
+        );
+    }
+    let Some(&at) = candidates.first() else {
         return Ok(());
     };
     let mut this = u32::from(u16_at(&t, at + 4).unwrap_or(0));
@@ -458,14 +467,21 @@ const DESCRIPTOR: u32 = 0x0807_4b50;
 /// 22 bytes, the longest comment, and the ZIP64 locator before it.
 const END_SEARCH: u64 = 22 + 0xFFFF + 20;
 
-/// The end of central directory record in `t`, searched for from the end.
-/// The comment length must fit what is left, so a signature inside the
-/// comment is not mistaken for the record.
-fn find_eocd(t: &[u8]) -> Option<usize> {
-    (0..t.len().saturating_sub(21)).rev().find(|&i| {
-        u32_at(t, i) == Some(EOCD)
-            && u16_at(t, i + 20).is_some_and(|n| i + 22 + n as usize <= t.len())
-    })
+/// Every end-of-archive record in `t`, the one nearest the end first. A
+/// record's comment is the last thing in a ZIP, so its length must end
+/// exactly at the end of `t`: a signature whose comment stops short has
+/// bytes after it and is a signature inside a comment, not the record.
+/// The real record's own comment can hold a forged one that also ends
+/// there, so all of them are returned and the caller accepts the set only
+/// when exactly one holds together.
+fn eocd_candidates(t: &[u8]) -> Vec<usize> {
+    (0..t.len().saturating_sub(21))
+        .rev()
+        .filter(|&i| {
+            u32_at(t, i) == Some(EOCD)
+                && u16_at(t, i + 20).is_some_and(|n| i + 22 + n as usize == t.len())
+        })
+        .collect()
 }
 
 /// The ZIP64 end record in `t` that ends where the locator at `locator`
@@ -505,7 +521,13 @@ pub fn rebuild_index(tail: &Tail, keep: u64) -> Result<Vec<u8>> {
         || anyhow!("the saved ZIP index is damaged. Run extract to complete the extraction");
     let t = &tail.bytes;
 
-    let eocd = find_eocd(t).ok_or_else(damaged)?;
+    // The saved tail is HatchZip's own write, but the archive it came from
+    // can hold a forged record in its comment, so an end that reads two
+    // ways is refused rather than guessed at.
+    let eocd = match eocd_candidates(t).as_slice() {
+        [one] => *one,
+        _ => return Err(damaged()),
+    };
     let comment_len = u16_at(t, eocd + 20).ok_or_else(damaged)? as usize;
     let comment = &t[eocd + 22..eocd + 22 + comment_len];
 
@@ -763,6 +785,10 @@ fn check_part_count(parts: &[Part], this: u64) -> Result<()> {
 /// segments the end record names, that every (disk, offset) lies inside
 /// its segment, and that the central directory runs without a gap up to
 /// the end records.
+///
+/// The real end record's own comment can hold a forged one, so every
+/// record that fits the end of the set is read, and the set is accepted
+/// only when exactly one of them holds together.
 fn parse_split(
     read: &mut dyn FnMut(u64, usize) -> Result<Vec<u8>>,
     lowest: u64,
@@ -772,10 +798,48 @@ fn parse_split(
     let total = parts[n].start + parts[n].len;
     let want = (total - lowest).min(END_SEARCH);
     let t = read(total - want, want as usize)?;
-    let at = find_eocd(&t).ok_or_else(|| damaged("the last part has no end record"))?;
-    let eocd = total - want + at as u64;
-    let short = |i: usize| u64::from(u16_at(&t, at + i).unwrap_or(0));
-    let word = |i: usize| u64::from(u32_at(&t, at + i).unwrap_or(0));
+    let candidates = eocd_candidates(&t);
+    let mut valid = Vec::new();
+    let mut only = None;
+    for &at in &candidates {
+        match parse_end_record(&t, at, total - want, lowest, parts, read) {
+            Ok(index) => valid.push(index),
+            // A lone record reports its own failure, so a set that is
+            // merely damaged still says what is wrong with it.
+            Err(e) if candidates.len() == 1 => only = Some(e),
+            Err(_) => {}
+        }
+    }
+    if candidates.is_empty() {
+        return Err(damaged("the last part has no end record"));
+    }
+    if valid.len() == 1 {
+        return Ok(valid.remove(0));
+    }
+    if valid.is_empty() {
+        return Err(only.unwrap_or_else(|| {
+            damaged("no end record at the end of the last part holds together")
+        }));
+    }
+    Err(damaged(
+        "the last part ends in more than one readable index, so the real one cannot be told \
+         from a forged one",
+    ))
+}
+
+/// One end-of-archive record at `at` bytes into `t`, whose first byte sits
+/// at `base` in the joined set.
+fn parse_end_record(
+    t: &[u8],
+    at: usize,
+    base: u64,
+    lowest: u64,
+    parts: &[Part],
+    read: &mut dyn FnMut(u64, usize) -> Result<Vec<u8>>,
+) -> Result<SplitIndex> {
+    let eocd = base + at as u64;
+    let short = |i: usize| u64::from(u16_at(t, at + i).unwrap_or(0));
+    let word = |i: usize| u64::from(u32_at(t, at + i).unwrap_or(0));
     let comment = t[at + 22..at + 22 + short(20) as usize].to_vec();
     let (mut this, mut cd_disk) = (short(4), short(6));
     let (mut on_this, mut count) = (short(8), short(10));
@@ -1066,6 +1130,17 @@ pub fn open_split(
             )?
         }
     };
+    // A set whose index names no entries would be extracted in place by
+    // deleting it, and by nothing else: no honest writer splits an empty
+    // ZIP, and a forged empty index is exactly how a comment lies. Refused
+    // before anything is touched.
+    if index.entries.is_empty() {
+        return Err(Unsupported(anyhow!(
+            "this split ZIP's index names no entries, so extracting it in place would only \
+             delete it. Nothing was modified"
+        ))
+        .into());
+    }
     let normalized = normalize(&index)?;
     // On resume, what lies between the last entry's data and the index (a
     // data descriptor) is served from the saved tail too.
@@ -1637,6 +1712,107 @@ mod tests {
         )
         .unwrap();
         assert_eq!(normalize(&fresh).unwrap(), normalize(&resumed).unwrap());
+    }
+
+    /// A forged end record planted as the real one's comment must not pass
+    /// for the index. It names an empty archive and points its empty
+    /// central directory at itself, so on its own it holds together; taking
+    /// it at face value would delete every part with nothing extracted.
+    #[test]
+    fn a_forged_end_record_in_the_comment_is_refused() {
+        let (zip, _) = many_files();
+        let (mut joined, parts) = split_set(&zip, 7_000, false);
+        let last = parts.len() - 1;
+        let real = joined.len() - 22;
+        assert_eq!(u32_at(&joined, real).unwrap(), EOCD);
+        let mut fake = EOCD.to_le_bytes().to_vec();
+        fake.extend_from_slice(&(last as u16).to_le_bytes());
+        fake.extend_from_slice(&(last as u16).to_le_bytes());
+        fake.extend_from_slice(&0u16.to_le_bytes());
+        fake.extend_from_slice(&0u16.to_le_bytes());
+        fake.extend_from_slice(&0u32.to_le_bytes());
+        let off = joined.len() - parts[last].start as usize;
+        fake.extend_from_slice(&(off as u32).to_le_bytes());
+        fake.extend_from_slice(&0u16.to_le_bytes());
+        // The real record's comment becomes the forged one, so both end
+        // exactly at the end of the set, and the set grows by it.
+        joined[real + 20..real + 22].copy_from_slice(&(fake.len() as u16).to_le_bytes());
+        joined.extend_from_slice(&fake);
+        let mut parts = parts;
+        parts[last].len += fake.len() as u64;
+
+        let err = match parse_split(&mut read_joined(&joined), 0, &parts) {
+            Ok(_) => panic!("the forged end record passed for the index"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("more than one readable index"),
+            "{err:#}"
+        );
+    }
+
+    /// A signature in the comment that does not hold together is just
+    /// bytes: the real record still names every entry.
+    #[test]
+    fn a_broken_signature_in_the_comment_is_ignored() {
+        let (zip, files) = many_files();
+        let (mut joined, parts) = split_set(&zip, 7_000, false);
+        let real = joined.len() - 22;
+        let mut fake = EOCD.to_le_bytes().to_vec();
+        fake.extend_from_slice(&((parts.len() - 1) as u16).to_le_bytes());
+        fake.extend_from_slice(&((parts.len() - 1) as u16).to_le_bytes());
+        fake.extend_from_slice(&0u16.to_le_bytes());
+        // Two entries its empty central directory does not hold.
+        fake.extend_from_slice(&2u16.to_le_bytes());
+        fake.extend_from_slice(&0u32.to_le_bytes());
+        let off = joined.len() - parts[parts.len() - 1].start as usize;
+        fake.extend_from_slice(&(off as u32).to_le_bytes());
+        fake.extend_from_slice(&0u16.to_le_bytes());
+        joined[real + 20..real + 22].copy_from_slice(&(fake.len() as u16).to_le_bytes());
+        joined.extend_from_slice(&fake);
+        let mut parts = parts;
+        let last = parts.len() - 1;
+        parts[last].len += fake.len() as u64;
+
+        let index = parse_split(&mut read_joined(&joined), 0, &parts).unwrap();
+        assert_eq!(index.entries.len(), files.len());
+    }
+
+    /// A saved tail whose end holds two readable records is refused: which
+    /// is the real one cannot be told, and a forged one must not become
+    /// the index of the archive a restore writes back.
+    #[test]
+    fn a_tail_with_two_readable_end_records_is_refused() {
+        let (zip, _) = many_files();
+        let (mut joined, parts) = split_set(&zip, 7_000, false);
+        let index = parse_split(&mut read_joined(&joined), 0, &parts).unwrap();
+        let start = index.cd_start;
+        let real = joined.len() - 22;
+        let mut fake = EOCD.to_le_bytes().to_vec();
+        fake.extend_from_slice(&((parts.len() - 1) as u16).to_le_bytes());
+        fake.extend_from_slice(&((parts.len() - 1) as u16).to_le_bytes());
+        fake.extend_from_slice(&0u16.to_le_bytes());
+        fake.extend_from_slice(&0u16.to_le_bytes());
+        fake.extend_from_slice(&0u32.to_le_bytes());
+        // Its empty central directory starts at itself, so the offsets the
+        // restore path works in agree.
+        fake.extend_from_slice(&(joined.len() as u32).to_le_bytes());
+        fake.extend_from_slice(&0u16.to_le_bytes());
+        joined[real + 20..real + 22].copy_from_slice(&(fake.len() as u16).to_le_bytes());
+        joined.extend_from_slice(&fake);
+        let tail = Tail {
+            start,
+            bytes: joined[start as usize..].to_vec(),
+        };
+
+        let err = match rebuild_index(&tail, index.entries[3].0) {
+            Ok(_) => panic!("a tail with two readable end records was trusted"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("the saved ZIP index is damaged"),
+            "{err:#}"
+        );
     }
 
     /// A restore's index names the disk the cut falls in, or the next one
