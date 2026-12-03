@@ -2094,8 +2094,9 @@ fn remove_after_extract(batch: &[Unit], out: &Path) {
 }
 
 /// A run that crashed after deleting the archive but before cleaning up only
-/// has its links and side files left to deal with. Returns a warning for the
-/// person if the folders could not be set.
+/// has its links and side files left to deal with; `session::open` hands
+/// one over only once every entry is journaled as extracted. Returns a
+/// warning for the person if the folders could not be set.
 pub fn finish_orphaned(journal: &mut Journal, paths: &Paths) -> Result<Option<String>> {
     let out = journal.output.clone();
     make_links_and_settle(journal, paths, &out)?;
@@ -2132,11 +2133,12 @@ fn make_links_and_settle(journal: &mut Journal, paths: &Paths, out: &Path) -> Re
             replace::settle(out, r)?;
             replace::remove(out)?;
         } else {
-            // The archive went missing with entries left to extract, so the
-            // run can never finish. What it moved aside is the only copy of
-            // files nothing was extracted over: it goes back. A file whose
-            // path was extracted over stays in the folder, since what sits
-            // there is the only copy of that entry. Nothing is deleted.
+            // Reached only if a future path hands over an unfinished run:
+            // every front end refuses one whose archive is gone before this.
+            // What was moved aside is the only copy of files nothing was
+            // extracted over, so it goes back; a file whose path was
+            // extracted over stays in the folder, since what sits there is
+            // the only copy of that entry. Nothing is deleted.
             replace::put_back(out, false)?;
         }
     }
