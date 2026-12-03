@@ -324,17 +324,27 @@ impl Paths {
         if self.beside_archive() {
             crate::chosen::forget(&self.archive);
         }
-        for p in [&self.folders, &self.tail, &self.journal] {
-            match fs::remove_file(p) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => {
-                    return Err(e).with_context(|| format!("removing {}", p.display()));
-                }
-                _ => {}
-            }
+        // The journal goes before the tail: a journal left behind without
+        // its tail cannot be loaded, while a tail left behind is never
+        // read again, since nothing points at it. The stub is last for a
+        // different reason: until the journal is gone, an older build must
+        // not take the `.zip` for a whole archive.
+        remove_one(&self.journal)?;
+        crate::engine::crash_point("removed-journal");
+        for p in [&self.tail, &self.folders] {
+            remove_one(p)?;
         }
-        // Last: until the journal is gone, an older build must not take the
-        // `.zip` for a whole archive.
         self.remove_stub()
+    }
+}
+
+/// Removes one progress file, taking its absence as already done.
+fn remove_one(p: &Path) -> Result<()> {
+    match fs::remove_file(p) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("removing {}", p.display()))
+        }
+        _ => Ok(()),
     }
 }
 
