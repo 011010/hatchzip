@@ -251,6 +251,34 @@ pub fn create_symlink(link: &Path, target: &Path) -> io::Result<()> {
     fs::write(link, target.to_string_lossy().as_bytes())
 }
 
+/// Whether the file at `path` is the link this run made: the text
+/// [`create_symlink`] stores, as a hard link's copy fallback also writes.
+pub fn symlink_is_ours(path: &Path, target: &Path) -> bool {
+    fs::read(path).is_ok_and(|b| b == target.to_string_lossy().as_bytes())
+}
+
+/// Whether two paths name one file, as a hard link and its target do. The
+/// file index is unique per volume, and a hard link shares it.
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+
+    let id = |p: &Path| -> Option<(u32, u64)> {
+        let f = fs::File::open(p).ok()?;
+        let mut i = BY_HANDLE_FILE_INFORMATION::default();
+        if unsafe { GetFileInformationByHandle(f.as_raw_handle() as _, &mut i) } == 0 {
+            return None;
+        }
+        Some((
+            i.dwVolumeSerialNumber,
+            (u64::from(i.nFileIndexHigh) << 32) | u64::from(i.nFileIndexLow),
+        ))
+    };
+    id(a).is_some_and(|x| Some(x) == id(b))
+}
+
 const ERROR_INVALID_FUNCTION: i32 = 1;
 const ERROR_NOT_SUPPORTED: i32 = 50;
 

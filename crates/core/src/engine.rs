@@ -2226,6 +2226,20 @@ fn make_link(link: &Link, out: &Path) -> Result<()> {
     if fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
         bail!("a folder already exists at this location");
     }
+    // Whatever else is at the path now must be a link this run made on an
+    // earlier attempt. A file of the person's that appeared since the
+    // crash is theirs to keep, and naming it lets them move it and
+    // resume, where it used to be replaced without a word.
+    if fs::symlink_metadata(&path).is_ok() {
+        let ours = if link.hard {
+            platform::same_file(&path, &out.join(&link.target))
+        } else {
+            platform::symlink_is_ours(&path, &link.target)
+        };
+        if !ours {
+            bail!("a file of yours is already there. Move it, then resume the extraction");
+        }
+    }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }

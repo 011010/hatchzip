@@ -1046,3 +1046,94 @@ fn a_name_longer_than_the_file_system_allows_is_refused_up_front() {
     let archive = write(tmp.path(), "long.zip", z.finish().unwrap().into_inner());
     assert_refused(&archive, "the name is longer than");
 }
+
+/// A file of the person's that appears at a pending link's path after the
+/// crash is not the run's to replace. The link pass used to overwrite it
+/// without a word, where a folder in the same place was already named.
+#[cfg(unix)]
+#[test]
+fn a_file_at_a_pending_link_path_is_kept_and_named() {
+    let tmp = TempDir::new().unwrap();
+    let archive = write(
+        tmp.path(),
+        "stranger.tar",
+        tar_bytes(&[Tar::File("a.txt", b"a\n"), Tar::Symlink("d", "a.txt")]),
+    );
+    let out = tmp.path().join("out");
+
+    let crashed = extract(
+        &archive,
+        &out,
+        &[
+            ("HATCHZIP_BATCH_ENTRIES", "1"),
+            ("HATCHZIP_CRASH_AT", "after-journal"),
+            ("HATCHZIP_CRASH_AFTER", "1"),
+        ],
+    );
+    assert!(!crashed.status.success());
+
+    fs::write(out.join("d"), b"someone else's file\n").unwrap();
+    let run = extract(&archive, &out, &[]);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(!run.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("every file is extracted, but 1 link could not be created"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("'d' (symbolic link to 'a.txt'): a file of yours is already there"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read(out.join("d")).unwrap(), b"someone else's file\n");
+
+    fs::rename(out.join("d"), out.join("mine.txt")).unwrap();
+    assert_ok(&extract(&archive, &out, &[]));
+    assert_eq!(fs::read_link(out.join("d")).unwrap(), Path::new("a.txt"));
+    assert_consumed(&archive);
+}
+
+/// A link the run already made is made again on a retry: what sits at its
+/// path then is the run's own link, not a file of the person's to keep.
+#[cfg(unix)]
+#[test]
+fn a_link_the_run_made_is_made_again_on_a_retry() {
+    let tmp = TempDir::new().unwrap();
+    let archive = write(
+        tmp.path(),
+        "remade.tar",
+        tar_bytes(&[
+            Tar::File("a.txt", b"a\n"),
+            Tar::Symlink("soft", "a.txt"),
+            Tar::HardLink("hard", "a.txt"),
+        ]),
+    );
+    let out = tmp.path().join("out");
+    let crashed = extract(
+        &archive,
+        &out,
+        &[
+            ("HATCHZIP_BATCH_ENTRIES", "1"),
+            ("HATCHZIP_CRASH_AT", "after-journal"),
+            ("HATCHZIP_CRASH_AFTER", "2"),
+        ],
+    );
+    assert!(!crashed.status.success());
+    // One link blocked by a folder: the pass makes the other, and the
+    // retry makes it again over itself.
+    fs::create_dir(out.join("hard")).unwrap();
+    for _ in 0..2 {
+        let run = extract(&archive, &out, &[]);
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(!run.status.success(), "{stderr}");
+        assert!(
+            stderr.contains("every file is extracted, but 1 link could not be created"),
+            "{stderr}"
+        );
+        assert!(fs::symlink_metadata(out.join("hard")).unwrap().is_dir());
+    }
+    fs::rename(out.join("hard"), out.join("hard-folder")).unwrap();
+    assert_ok(&extract(&archive, &out, &[]));
+    assert_eq!(fs::read_link(out.join("soft")).unwrap(), Path::new("a.txt"));
+    assert!(fs::symlink_metadata(out.join("hard")).is_ok_and(|m| m.is_file()));
+    assert_consumed(&archive);
+}
