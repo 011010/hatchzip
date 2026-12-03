@@ -187,6 +187,29 @@ pub(crate) fn check_volumes_cancellable(
                     sfv_display
                 );
             }
+            // On disk but out of reach: the volumes are numbered, and one
+            // before it is gone, since discovery stops at the first gap.
+            // Going on would claim every checksum matched without reading
+            // this one.
+            let missing = crate::archive::storage::volume_path_in(
+                storage.primary(),
+                storage.parts().len(),
+                storage.parts().len() + 1,
+            )
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+            match missing {
+                Some(missing) => bail!(
+                    "{} listed in {} comes after {}, which is missing. Nothing was modified",
+                    entry.file_name,
+                    sfv_display,
+                    missing
+                ),
+                None => bail!(
+                    "{} listed in {} comes after a missing volume. Nothing was modified",
+                    entry.file_name,
+                    sfv_display
+                ),
+            }
         }
     }
 
