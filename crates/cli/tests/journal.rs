@@ -166,11 +166,24 @@ fn a_journal_in_an_old_format_without_its_record_is_refused() {
 
 /// Where a run notes the folder of the extraction it starts.
 fn records(archive: &Path) -> Vec<PathBuf> {
-    let raw = crc32fast::hash(archive.as_os_str().as_encoded_bytes());
-    let folded = crc32fast::hash(archive.to_string_lossy().to_lowercase().as_bytes());
-    let mut out = vec![state_dir().join(format!("{raw:08x}.json"))];
-    if folded != raw {
-        out.push(state_dir().join(format!("{folded:08x}.json")));
+    let mut keys = vec![
+        crc32fast::hash(archive.as_os_str().as_encoded_bytes()),
+        crc32fast::hash(archive.to_string_lossy().to_lowercase().as_bytes()),
+    ];
+    // The record is keyed on the archive as the disk resolves it, which
+    // on macOS spells the temp folder /private/var rather than /var.
+    if let Ok(c) = fs::canonicalize(archive) {
+        keys.push(crc32fast::hash(
+            c.to_string_lossy().to_lowercase().as_bytes(),
+        ));
+        keys.push(crc32fast::hash(c.as_os_str().as_encoded_bytes()));
+    }
+    let mut out = Vec::new();
+    for k in keys {
+        let p = state_dir().join(format!("{k:08x}.json"));
+        if !out.contains(&p) {
+            out.push(p);
+        }
     }
     out
 }
@@ -474,4 +487,53 @@ fn restore(archive: &Path, out: Option<&Path>) -> Output {
         args.extend(["-o", o.to_str().unwrap()]);
     }
     hatchzip(&args, &[])
+}
+
+/// A run started through one spelling of the archive's path resumes
+/// through another. The record that vouches for the journal is keyed on
+/// the archive itself, not on how its folder was written: a shortened
+/// form was refused with advice to delete the journal, the only index
+/// that could rebuild the archive.
+#[test]
+fn a_run_resumes_through_another_spelling_of_the_path() {
+    let tmp = TempDir::new().unwrap();
+    let real = tmp.path().join("real");
+    fs::create_dir(&real).unwrap();
+    fs::create_dir(tmp.path().join("x")).unwrap();
+    let archive = tar_of(&real, "game.tar", &files());
+
+    let shortened = tmp.path().join("x/../real/game.tar");
+    assert!(!extract_here(&shortened, &crash()).status.success());
+    let out = real.join("game");
+    assert!(!out.join("one.txt").exists(), "the run barely started");
+
+    assert_ok(&extract_here(&archive, &[]));
+    for (name, data) in files() {
+        assert_eq!(fs::read(out.join(&name)).unwrap(), data, "{name}");
+    }
+    assert_consumed(&archive);
+}
+
+/// The same through a symlinked folder, which is how `/tmp` reaches
+/// `/private/tmp` on macOS.
+#[cfg(unix)]
+#[test]
+fn a_run_resumes_through_a_symlinked_folder() {
+    let tmp = TempDir::new().unwrap();
+    let real = tmp.path().join("real");
+    fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, tmp.path().join("via")).unwrap();
+    let archive = tar_of(&real, "game.tar", &files());
+
+    assert!(
+        !extract_here(&tmp.path().join("via/game.tar"), &crash())
+            .status
+            .success()
+    );
+    assert_ok(&extract_here(&archive, &[]));
+    let out = real.join("game");
+    for (name, data) in files() {
+        assert_eq!(fs::read(out.join(&name)).unwrap(), data, "{name}");
+    }
+    assert_consumed(&archive);
 }

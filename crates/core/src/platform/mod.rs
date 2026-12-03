@@ -1,7 +1,8 @@
 //! Everything that differs between operating systems. Each file provides the
 //! same items; nothing outside this module may use `cfg(target_os)`.
 
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
 mod unix;
@@ -32,14 +33,72 @@ pub fn ansi_bytes(_s: &str) -> Option<Vec<u8>> {
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 compile_error!("HatchZip has no platform module for this system yet; add one in src/platform/");
 
-/// Path bytes for record hashing and comparison; folds case only when the folder ignores it.
+/// Path bytes for record hashing and comparison; folds case only when the
+/// folder ignores it. The path is resolved against what is on disk first,
+/// so two spellings of one archive, through a symlink or a shortened form,
+/// give one key and a run started through one resumes through the other.
 pub fn path_key(path: &Path) -> Vec<u8> {
+    let resolved = resolved(path);
+    let dir = resolved
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(crate::fsutil::existing_ancestor)
+        .unwrap_or_else(|| crate::fsutil::existing_ancestor(&resolved));
+    path_key_with(&resolved, ignores_case(&dir))
+}
+
+/// The same without resolving, which is what records written before paths
+/// were resolved are keyed on, so they are still found and removed.
+pub(crate) fn lexical_path_key(path: &Path) -> Vec<u8> {
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map(crate::fsutil::existing_ancestor)
         .unwrap_or_else(|| crate::fsutil::existing_ancestor(path));
     path_key_with(path, ignores_case(&dir))
+}
+
+/// `path` with its symlinked and shortened parts resolved against what is
+/// on disk: the nearest part that exists is canonicalized and the rest,
+/// which may not, is appended as it is written. What cannot be resolved
+/// keeps the plain absolute form.
+fn resolved(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let Ok(plain) = std::path::absolute(path) else {
+        return path.to_path_buf();
+    };
+    if let Ok(c) = fs::canonicalize(&plain) {
+        return c;
+    }
+    // A `..` over a part that is not there cannot be resolved from what
+    // is on disk; comparing the plain form is the honest answer.
+    if plain
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return plain;
+    }
+    let mut existing = plain.clone();
+    let mut missing = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name().map(|n| n.to_os_string()) else {
+            break;
+        };
+        if !existing.pop() {
+            break;
+        }
+        missing.push(name);
+    }
+    match fs::canonicalize(&existing) {
+        Ok(mut c) => {
+            for name in missing.iter().rev() {
+                c.push(name);
+            }
+            c
+        }
+        Err(_) => plain,
+    }
 }
 
 fn path_key_with(path: &Path, fold: bool) -> Vec<u8> {
