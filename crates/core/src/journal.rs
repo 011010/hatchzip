@@ -60,6 +60,12 @@ const READABLE: [u32; 8] = [2, 3, 4, 5, 6, 7, 8, 9];
 /// that know split ZIPs open the set from its `.z01` and never read it.
 const STUB_VERSION: u32 = 1000;
 
+/// The most a saved index can hold: the same bound the ZIP parser puts on
+/// one, and far more than any archive's index needs. A tail file past it
+/// was not written by this run, and reading it whole would take the
+/// memory before any check could say so.
+const MAX_TAIL: u64 = 1_000_000_000;
+
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Link {
     pub path: PathBuf,
@@ -529,11 +535,29 @@ impl Journal {
             journal.only.is_some(),
         );
         journal.check_bound(paths)?;
+        // A file past what a saved index can hold is not one HatchZip
+        // wrote, and reading it whole would take the memory before any
+        // check could run: journals are read before their owner is.
+        let tail_size = fs::metadata(&paths.tail)
+            .with_context(|| format!("reading {}", paths.tail.display()))?
+            .len();
+        if tail_size > MAX_TAIL {
+            bail!(
+                "{} is larger than any saved index HatchZip writes, so it does not belong to \
+                 {}. Nothing was modified",
+                paths.tail.display(),
+                paths.archive.display()
+            );
+        }
         let tail =
             fs::read(&paths.tail).with_context(|| format!("reading {}", paths.tail.display()))?;
-        let len: u64 = journal.parts.iter().map(|(_, l)| l).sum();
+        let len = journal
+            .parts
+            .iter()
+            .try_fold(0u64, |sum, (_, l)| sum.checked_add(*l))
+            .ok_or_else(|| anyhow!("{} is damaged", paths.journal.display()))?;
         if crc32fast::hash(&tail) != journal.tail_crc
-            || journal.tail_start + tail.len() as u64 != len
+            || journal.tail_start.checked_add(tail.len() as u64) != Some(len)
         {
             bail!("{} does not match its journal", paths.tail.display());
         }

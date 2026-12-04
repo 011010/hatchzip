@@ -1494,7 +1494,14 @@ impl Run<'_> {
         let step = stream_step();
         let mut punching = self.job.punch_support();
         let what = format!("'{}'", item.path.display());
-        self.ensure_room(out, &what, item.size - written, punching)?;
+        let left = item.size.checked_sub(written).ok_or_else(|| {
+            anyhow!(
+                "the journal records more of '{}' written than the archive holds. The archive \
+                 will not be modified",
+                item.path.display()
+            )
+        })?;
+        self.ensure_room(out, &what, left, punching)?;
 
         let mut buf = vec![0; BUF_SIZE];
         loop {
@@ -1753,7 +1760,9 @@ impl Run<'_> {
                     let f = open
                         .take()
                         .ok_or_else(|| anyhow!("the tar stream ends a file it never began"))?;
-                    let pad = f.item.size.next_multiple_of(4096) - f.item.size;
+                    let pad = f.item.size.checked_next_multiple_of(4096).ok_or_else(|| {
+                        anyhow!("'{}' has a size HatchZip cannot pad", f.item.path.display())
+                    })? - f.item.size;
                     let path = f.item.path.clone();
                     let parent = f.dest.parent().map(Path::to_path_buf);
                     f.finish()
