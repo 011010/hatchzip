@@ -401,6 +401,13 @@ pub fn flush_renamed(_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Renames `from` to `to`, replacing what is at `to` like `fs::rename`.
+/// The folder flush the callers run is what makes the new name durable
+/// here, so `flush` changes nothing.
+pub fn rename_flushed(from: &Path, to: &Path, _flush: bool) -> io::Result<()> {
+    fs::rename(from, to)
+}
+
 /// Makes a symbolic link where nothing is, failing with `AlreadyExists`
 /// where something is.
 pub fn create_symlink_new(link: &Path, target: &Path) -> io::Result<()> {
